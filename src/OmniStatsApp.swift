@@ -27,12 +27,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsController: SettingsWindowController?
     private var scheduleRunner: ChargeScheduleRunner?
     // Called on the main thread, where the menu-bar manager lives.
-    lazy var menuBar = MenuBarManager(store: store) { [weak self] in
+    lazy var menuBar = MenuBarManager(store: store, anchor: { [weak self] in
         MainActor.assumeIsolated {
-            guard let window = self?.statusController?.statusItem.button?.window, let screen = window.screen else { return nil }
+            guard let window = self?.statusController?.statusItem.button?.window,
+                  window.frame.height > 0, let screen = window.screen else { return nil }
             return screen.frame.maxX - window.frame.minX
         }
-    }
+    })
     private var settingsObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -67,9 +68,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // Re-opening OmniStats from Finder or Spotlight reveals Settings when the
+    // menu-bar icon is obscured by the notch on a crowded bar.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        settingsController?.show()
+        return true
+    }
+
     // omnistats:// links (Shortcuts "Open URL", Terminal `open`).
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
+            if url.scheme?.lowercased() == "omnistats", url.host?.lowercased() == "settings" {
+                let raw = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let section = SettingsSection.allCases.first { $0.rawValue.caseInsensitiveCompare(raw) == .orderedSame }
+                settingsController?.show(section: section)
+                continue
+            }
             guard let command = AutomationCommand(url: url) else { continue }
             if command == .openBatterySettings { settingsController?.show(section: .battery) }
             else { charge.perform(command) }
@@ -77,6 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        menuBar.shutdown()
         store.flush()
         batteryHistory.flush()
         monitor.shutdown()

@@ -252,6 +252,28 @@ enum RuntimeTests {
             updater: Updater(updater: updaterController.updater), activity: activity, battery: batterySampler)
         var previousSettingsFrame: NSRect?
 
+        if ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 {
+            check(status.usesExpandedInterfaceSession,
+                  "macOS 27+ must adopt NSStatusItemExpandedInterfaceDelegate")
+            final class MockExpandedSession: NSObject {
+                var cancelled = false
+                @objc func cancel() { cancelled = true }
+            }
+            let firstSession = MockExpandedSession()
+            status.statusItem(status.statusItem, didBeginExpandedInterfaceSession: firstSession)
+            drain()
+            check(status.panel?.isVisible == true && !firstSession.cancelled,
+                  "Beginning an expanded-interface session must open the dashboard")
+            status.statusItemDidEndExpandedInterfaceSession(status.statusItem, animated: false)
+            drain()
+            check(status.panel == nil, "Ending an expanded-interface session must dismiss the dashboard")
+            let bounceSession = MockExpandedSession()
+            status.statusItem(status.statusItem, didBeginExpandedInterfaceSession: bounceSession)
+            check(status.panel == nil && bounceSession.cancelled,
+                  "An immediate session bounce right after dismissal must cancel instead of reopening")
+            drain(0.25)
+        }
+
         // Warm up framework caches before measuring repeated window lifetimes.
         for iteration in 0..<12 {
             weak var panelHost: NSView?

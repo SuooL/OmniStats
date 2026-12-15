@@ -111,6 +111,7 @@ final class StatusItemController: NSObject, NSWindowDelegate {
     private var resizing = false              // re-entrancy guard for layout → setFrame → layout
     private var closingPanel = false
     private var lastClose = Date.distantPast
+    private(set) var usesExpandedInterfaceSession = false
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private var bag = Set<AnyCancellable>()
@@ -128,11 +129,13 @@ final class StatusItemController: NSObject, NSWindowDelegate {
         self.charge = charge ?? ChargeController(monitor: mon)
         super.init()
 
-        if let button = statusItem.button {
+        if Self.installExpandedInterfaceDelegate(self, on: statusItem) {
+            usesExpandedInterfaceSession = true
+        } else if let button = statusItem.button {
             button.target = self
             button.action = #selector(togglePanel)
-            button.imagePosition = .imageOnly
         }
+        statusItem.button?.imagePosition = .imageOnly
 
         // A sensor refresh publishes several fields synchronously. Queue only
         // one render for the entire batch, after all values have settled.
@@ -370,6 +373,52 @@ final class StatusItemController: NSObject, NSWindowDelegate {
         layoutNetworkDetails()
     }
 
+    // MARK: macOS 27+ NSStatusItemExpandedInterfaceDelegate runtime bridge
+    // Loaded by selector so the app keeps its macOS 13 deployment target and builds
+    // cleanly on older CI SDKs while participating in MenuBarAgent's pill highlight
+    // and menu-tracking lifecycle on macOS 27+.
+    private static let setExpandedDelegateSel = NSSelectorFromString("setExpandedInterfaceDelegate:")
+    private static let expandedSessionSel = NSSelectorFromString("expandedInterfaceSession")
+    private static let cancelSessionSel = NSSelectorFromString("cancel")
+
+    @discardableResult
+    static func installExpandedInterfaceDelegate(_ delegate: AnyObject?, on item: NSStatusItem) -> Bool {
+        guard item.responds(to: setExpandedDelegateSel),
+              let imp = item.method(for: setExpandedDelegateSel) else { return false }
+        typealias SetFn = @convention(c) (AnyObject, Selector, AnyObject?) -> Void
+        unsafeBitCast(imp, to: SetFn.self)(item, setExpandedDelegateSel, delegate)
+        return true
+    }
+
+    static func currentExpandedInterfaceSession(on item: NSStatusItem) -> AnyObject? {
+        guard item.responds(to: expandedSessionSel),
+              let imp = item.method(for: expandedSessionSel) else { return nil }
+        typealias GetFn = @convention(c) (AnyObject, Selector) -> Unmanaged<AnyObject>?
+        return unsafeBitCast(imp, to: GetFn.self)(item, expandedSessionSel)?.takeUnretainedValue()
+    }
+
+    static func cancelExpandedInterfaceSession(_ session: AnyObject?) {
+        guard let obj = session as? NSObject,
+              obj.responds(to: cancelSessionSel),
+              let imp = obj.method(for: cancelSessionSel) else { return }
+        typealias CancelFn = @convention(c) (AnyObject, Selector) -> Void
+        unsafeBitCast(imp, to: CancelFn.self)(obj, cancelSessionSel)
+    }
+
+    @objc(statusItem:didBeginExpandedInterfaceSession:)
+    func statusItem(_ statusItem: NSStatusItem, didBeginExpandedInterfaceSession session: AnyObject) {
+        guard Date().timeIntervalSince(lastClose) > 0.2 else {
+            Self.cancelExpandedInterfaceSession(session)
+            return
+        }
+        openPanel()
+    }
+
+    @objc(statusItemDidEndExpandedInterfaceSession:animated:)
+    func statusItemDidEndExpandedInterfaceSession(_ statusItem: NSStatusItem, animated: Bool) {
+        closePanel()
+    }
+
     @objc private func togglePanel() {
         if panel?.isVisible == true {
             closePanel()
@@ -384,9 +433,25 @@ final class StatusItemController: NSObject, NSWindowDelegate {
 
     func openPanel() {
         guard panel?.isVisible != true else { return }
-        guard let button = statusItem.button, let buttonWindow = button.window else { return }
-        let anchor = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
-        panelVisibleFrame = (buttonWindow.screen ?? NSScreen.main)?.visibleFrame
+        guard let button = statusItem.button else { return }
+        let mouse = NSEvent.mouseLocation
+        let mouseScreen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) }
+        let buttonWindow = button.window
+        let rawAnchor = buttonWindow.map { $0.convertToScreen(button.convert(button.bounds, to: nil)) }
+        // Scene-backed status items on macOS 27 have a zero-height window frame
+        // when overflowed or before MenuBarAgent attaches a scene; fall back to
+        // the pointer's screen rather than anchoring off-screen at (0, 0).
+        let hasWindowAnchor = buttonWindow != nil && buttonWindow!.frame.height > 0
+        let screen = (hasWindowAnchor ? buttonWindow?.screen : nil) ?? mouseScreen ?? buttonWindow?.screen ?? NSScreen.main
+        panelVisibleFrame = screen?.visibleFrame
+        let anchor: NSRect
+        if let rawAnchor, hasWindowAnchor {
+            anchor = rawAnchor
+        } else if let visible = panelVisibleFrame {
+            anchor = NSRect(x: mouse.x - 16, y: visible.maxY, width: 32, height: 24)
+        } else {
+            anchor = NSRect(x: mouse.x - 16, y: mouse.y, width: 32, height: 24)
+        }
         if let visible = panelVisibleFrame {
             // Overflowed menu-bar items can have an off-screen anchor during
             // programmatic opening; keep the dashboard on its actual screen.
@@ -401,13 +466,15 @@ final class StatusItemController: NSObject, NSWindowDelegate {
         let frameSize = panel.frameRect(forContentRect: NSRect(origin: .zero, size: boundedContentSize(size))).size
 
         var x = anchor.midX - frameSize.width / 2
-        if let visible = (buttonWindow.screen ?? NSScreen.main)?.visibleFrame {
+        if let visible = panelVisibleFrame {
             x = min(max(visible.minX + 8, x), visible.maxX - frameSize.width - 8)
         }
 
         panel.setFrame(NSRect(x: x, y: pinnedTop - frameSize.height,
                               width: frameSize.width, height: frameSize.height), display: false)
-        button.highlight(true)
+        if Self.currentExpandedInterfaceSession(on: statusItem) == nil {
+            button.highlight(true)
+        }
         panel.makeKeyAndOrderFront(nil)
         scrolling?.contentView.scroll(to: .zero)
         activity.panelVisible = true
@@ -423,6 +490,7 @@ final class StatusItemController: NSObject, NSWindowDelegate {
         panel.orderOut(nil)
         activity.panelVisible = false
         statusItem.button?.highlight(false)
+        Self.cancelExpandedInterfaceSession(Self.currentExpandedInterfaceSession(on: statusItem))
         panelState.netExpanded = false
         closeNetworkDetails()
         netProc.enabled = false          // stop the nettop child as soon as it's off screen

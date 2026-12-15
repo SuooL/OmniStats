@@ -47,7 +47,7 @@ Macs whose firmware exposes writable fan keys (see [How fan control works](#how-
 - 🔒 In-app privileged-helper install (single native prompt, no Terminal)
 - 🚀 Optional launch at login (General → Startup)
 - 🗑 Uninstall apps together with their settings, caches, launch agents, daemons and helpers (all moved to the Trash)
-- 🫥 Hide menu bar icons you rarely use behind ‹, Bartender-style, with no permissions (macOS 13–26)
+- 🫥 Hide menu bar icons you rarely use behind ‹, Bartender-style, with no permissions (macOS 13+)
 - 🔋 Battery: charge, health, live power flow and 30 days of history charts (charge, power, current, temperature) without administrator access, plus an optional charge limit with sailing mode (through the helper)
 - ⬆️ Built-in update check with optional one-click self-update
 - 🪶 Tiny native SwiftUI app — no Electron, no background bloat
@@ -209,19 +209,25 @@ goes to the Trash, so it can be restored.
 
 ## Menu bar icons
 
-**Settings → Menu Bar Icons** (off by default) adds a ‹ control and a | divider
-next to OmniStats' icon. Hold ⌘ and drag the icons you rarely use to the left
-of the divider; click ‹ (or press your shortcut) to show them, and they hide
-again after the delay you choose. An optional dashed divider adds an
-always-hidden section, revealed by ⌥-clicking or right-clicking ‹.
+**Settings → Menu Bar Icons** (off by default) tucks rarely used menu bar icons
+behind a ‹ control next to OmniStats' icon, with **no Accessibility or Screen
+Recording permission** required:
 
-- It works like Hidden Bar: when hidden, the divider widens to push everything
-  to its left off-screen. No Accessibility or Screen Recording permission is
-  involved, so updates never affect it.
-- If the divider ends up right of ‹, OmniStats refuses to hide (so ‹ can't
-  vanish) and the pane asks you to drag it back.
-- macOS 27 rebuilt the menu bar and drops over-wide items, so the feature is
-  unavailable there for now.
+- **macOS 13–26 (divider mode):** adds ‹ and a `|` divider (plus an optional
+  dashed `┆` always-hidden divider). Hold ⌘ and drag icons left of `|` to hide
+  them; when collapsed, the divider widens to push everything left of it
+  off-screen. If `|` ends up right of ‹, OmniStats refuses to collapse so ‹
+  cannot vanish.
+- **macOS 27 and later (app allowlist mode):** macOS 27 renders the menu bar as
+  one unified `MenuBarAgent` window and drops over-wide spacers, so OmniStats
+  places only ‹ in the menu bar and lets you pick **Shown / Hidden / Always**
+  per app in Settings, applying visibility natively through the system menu bar
+  service. (OmniStats must live in `/Applications` for macOS 27 to keep ‹
+  visible while other apps are hidden.)
+- Click ‹ (or press your global shortcut) to reveal hidden icons; ⌥-click or
+  right-click ‹ to reveal always-hidden ones too. Icons hide again automatically
+  after your chosen delay once the pointer leaves the menu bar, and quitting
+  OmniStats restores every icon automatically.
 
 ## Hardware-friendly control
 
