@@ -68,9 +68,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // Re-opening OmniStats from Finder or Spotlight reveals Settings when the
+    // menu-bar icon is obscured by the notch on a crowded bar.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        settingsController?.show()
+        return true
+    }
+
     // omnistats:// links (Shortcuts "Open URL", Terminal `open`).
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
+            if url.scheme?.lowercased() == "omnistats", url.host?.lowercased() == "settings" {
+                let raw = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let section = SettingsSection.allCases.first { $0.rawValue.caseInsensitiveCompare(raw) == .orderedSame }
+                settingsController?.show(section: section)
+                continue
+            }
             guard let command = AutomationCommand(url: url) else { continue }
             if command == .openBatterySettings { settingsController?.show(section: .battery) }
             else { charge.perform(command) }
