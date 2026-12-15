@@ -10,7 +10,13 @@ DIST       := dist
 SRC        := src
 
 CLANG      := clang
-SWIFTC     := swiftc
+XCODE_SWIFTC := /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc
+XCODE_SDK    := /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk
+DEFAULT_SWIFTC := $(shell if printf '' | swiftc -module-cache-path "$${TMPDIR:-/tmp}/omnistats-swiftcheck" -typecheck - >/dev/null 2>&1; then echo "swiftc"; \
+  elif [ -x "$(XCODE_SWIFTC)" ] && [ -d "$(XCODE_SDK)" ]; then echo "$(XCODE_SWIFTC) -sdk $(XCODE_SDK)"; \
+  else echo "swiftc"; fi)
+SWIFTC     ?= $(DEFAULT_SWIFTC)
+SWIFT_EXTRA_FLAGS ?=
 OBJC_FLAGS := -fobjc-arc -mmacosx-version-min=13.0
 C_FRAMEWORKS := -framework Foundation -framework IOKit -framework CoreFoundation
 SWIFT_FRAMEWORKS := -framework Cocoa -framework IOKit -framework CoreFoundation
@@ -62,7 +68,7 @@ sparkle: $(SPARKLE_FW)
 # --- SwiftUI menu-bar app binary ---
 SWIFT_SRCS := $(wildcard $(SRC)/*.swift)
 $(BUILD)/$(APP): $(SWIFT_SRCS) $(BUILD)/sensors.o $(BUILD)/control.o $(SRC)/bridge.h $(SPARKLE_FW) | $(BUILD)
-	$(SWIFTC) -O $(SWIFT_TARGET) -parse-as-library $(SWIFT_SRCS) \
+	$(SWIFTC) -O $(SWIFT_TARGET) $(SWIFT_EXTRA_FLAGS) -parse-as-library $(SWIFT_SRCS) \
 	  $(BUILD)/sensors.o $(BUILD)/control.o \
 	  -import-objc-header $(SRC)/bridge.h \
 	  -F $(SPARKLE_DIR) -framework Sparkle \
@@ -146,7 +152,7 @@ $(BUILD)/hardware_stubs.o: tests/hardware_stubs.c tests/hardware_stubs.h $(SRC)/
 	$(CLANG) -mmacosx-version-min=13.0 -I $(SRC) -c $< -o $@
 
 $(BUILD)/runtime-tests: $(filter-out $(SRC)/OmniStatsApp.swift,$(SWIFT_SRCS)) tests/RuntimeTests.swift $(BUILD)/hardware_stubs.o $(SRC)/bridge.h $(SPARKLE_FW) | $(BUILD)
-	$(SWIFTC) -O $(SWIFT_TARGET) -parse-as-library $(filter-out $(SRC)/OmniStatsApp.swift,$(SWIFT_SRCS)) tests/RuntimeTests.swift \
+	$(SWIFTC) -O $(SWIFT_TARGET) $(SWIFT_EXTRA_FLAGS) -parse-as-library $(filter-out $(SRC)/OmniStatsApp.swift,$(SWIFT_SRCS)) tests/RuntimeTests.swift \
 	  $(BUILD)/hardware_stubs.o -import-objc-header $(SRC)/bridge.h \
 	  -F $(SPARKLE_DIR) -framework Sparkle $(SWIFT_FRAMEWORKS) \
 	  -Xlinker -rpath -Xlinker $(abspath $(SPARKLE_DIR)) -o $@
@@ -162,7 +168,7 @@ $(BUILD)/ui-snapshots-Info.plist: packaging/Info.plist | $(BUILD)
 	@plutil -insert CFBundleShortVersionString -string "$$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' $<)" $@
 
 $(BUILD)/ui-snapshots-tool: $(filter-out $(SRC)/OmniStatsApp.swift,$(SWIFT_SRCS)) tests/UISnapshots.swift $(BUILD)/hardware_stubs.o $(BUILD)/ui-snapshots-Info.plist $(SRC)/bridge.h $(SPARKLE_FW) | $(BUILD)
-	$(SWIFTC) -O $(SWIFT_TARGET) -parse-as-library $(filter-out $(SRC)/OmniStatsApp.swift,$(SWIFT_SRCS)) tests/UISnapshots.swift \
+	$(SWIFTC) -O $(SWIFT_TARGET) $(SWIFT_EXTRA_FLAGS) -parse-as-library $(filter-out $(SRC)/OmniStatsApp.swift,$(SWIFT_SRCS)) tests/UISnapshots.swift \
 	  $(BUILD)/hardware_stubs.o -import-objc-header $(SRC)/bridge.h \
 	  -F $(SPARKLE_DIR) -framework Sparkle $(SWIFT_FRAMEWORKS) \
 	  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker $(BUILD)/ui-snapshots-Info.plist \
@@ -172,7 +178,7 @@ ui-snapshots: $(BUILD)/ui-snapshots-tool
 	@OMNISTATS_SNAPSHOT_DIR=$(BUILD)/ui-snapshots $(BUILD)/ui-snapshots-tool
 
 $(BUILD)/logic-tests: $(filter-out $(SRC)/OmniStatsApp.swift,$(SWIFT_SRCS)) tests/LogicTests.swift tests/test_bridge.h tests/hardware_stubs.h $(BUILD)/hardware_stubs.o $(SPARKLE_FW) | $(BUILD)
-	$(SWIFTC) -O $(SWIFT_TARGET) -parse-as-library $(filter-out $(SRC)/OmniStatsApp.swift,$(SWIFT_SRCS)) tests/LogicTests.swift \
+	$(SWIFTC) -O $(SWIFT_TARGET) $(SWIFT_EXTRA_FLAGS) -parse-as-library $(filter-out $(SRC)/OmniStatsApp.swift,$(SWIFT_SRCS)) tests/LogicTests.swift \
 	  $(BUILD)/hardware_stubs.o -import-objc-header tests/test_bridge.h \
 	  -F $(SPARKLE_DIR) -framework Sparkle $(SWIFT_FRAMEWORKS) \
 	  -Xlinker -rpath -Xlinker $(abspath $(SPARKLE_DIR)) -o $@

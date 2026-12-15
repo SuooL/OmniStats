@@ -358,6 +358,18 @@ static int readBatteryRegistry(BatteryReading *out) {
     CFTypeRef temperature = IORegistryEntryCreateCFProperty(service, CFSTR("Temperature"), kCFAllocatorDefault, 0);
     CFTypeRef fullyCharged = IORegistryEntryCreateCFProperty(service, CFSTR("FullyCharged"), kCFAllocatorDefault, 0);
     IOObjectRelease(service);
+    if(!temperature) {
+        io_service_t pack = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBatteryPack"));
+        if(pack) {
+            CFTypeRef packData = IORegistryEntryCreateCFProperty(pack, CFSTR("BatteryData"), kCFAllocatorDefault, 0);
+            if(packData && CFGetTypeID(packData) == CFDictionaryGetTypeID()) {
+                CFTypeRef packTemp = CFDictionaryGetValue((CFDictionaryRef)packData, CFSTR("Temperature"));
+                if(packTemp) temperature = CFRetain(packTemp);
+            }
+            if(packData) CFRelease(packData);
+            IOObjectRelease(pack);
+        }
+    }
     int value = 0, full = 0, centiDegrees = 0;
     if(current && CFGetTypeID(current) == CFNumberGetTypeID() && CFNumberGetValue((CFNumberRef)current, kCFNumberIntType, &value)
        && maximum && CFGetTypeID(maximum) == CFNumberGetTypeID() && CFNumberGetValue((CFNumberRef)maximum, kCFNumberIntType, &full)

@@ -70,6 +70,20 @@ enum ChartKind: String, Codable, CaseIterable, Identifiable {
     var title: String { self == .line ? L.t("chart.style.line") : L.t("chart.style.bars") }
 }
 
+// Per-app menu-bar visibility on macOS 27+, where MenuBarAgent hides apps via a
+// native allowlist instead of wide spacer status items.
+enum MenuBarAppPlacement: String, Codable, CaseIterable, Identifiable {
+    case shown, hidden, alwaysHidden
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .shown:        return L.t("mb.placement.shown")
+        case .hidden:       return L.t("mb.placement.hidden")
+        case .alwaysHidden: return L.t("mb.placement.always")
+        }
+    }
+}
+
 // A point on the temperature→speed curve. Y is a fan-agnostic percent (0–100)
 // mapped per fan onto [min,max] rpm.
 struct CurvePoint: Codable, Identifiable, Equatable {
@@ -108,7 +122,31 @@ struct OmniStatsConfig: Codable, Equatable {
     var menuBarAlwaysHidden: Bool = false
     var menuBarAutoHide: Int = 15            // seconds; 0 = never
     var menuBarHotKey: MenuBarHotKey? = nil
+    var menuBarHiddenApps: [String] = []     // macOS 27+: bundle IDs hidden behind ‹
+    var menuBarAlwaysHiddenApps: [String] = [] // macOS 27+: bundle IDs revealed only on ⌥/right-click ‹
     static let menuBarAutoHideChoices = [0, 5, 10, 15, 30, 60]
+
+    func menuBarPlacement(for bundleID: String) -> MenuBarAppPlacement {
+        if menuBarAlwaysHiddenApps.contains(where: { $0.caseInsensitiveCompare(bundleID) == .orderedSame }) {
+            return .alwaysHidden
+        }
+        if menuBarHiddenApps.contains(where: { $0.caseInsensitiveCompare(bundleID) == .orderedSame }) {
+            return .hidden
+        }
+        return .shown
+    }
+
+    mutating func setMenuBarPlacement(_ placement: MenuBarAppPlacement, for bundleID: String) {
+        let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !MenuBarLayout.isProtectedBundleID(trimmed) else { return }
+        menuBarHiddenApps.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+        menuBarAlwaysHiddenApps.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+        switch placement {
+        case .shown:        break
+        case .hidden:       menuBarHiddenApps.append(trimmed); menuBarHiddenApps.sort()
+        case .alwaysHidden: menuBarAlwaysHiddenApps.append(trimmed); menuBarAlwaysHiddenApps.sort()
+        }
+    }
 
     static let defaultCurve: [CurvePoint] = [
         CurvePoint(temp: 40, pct: 0),
@@ -158,7 +196,8 @@ extension OmniStatsConfig {
              showTempInMenuBar, showNetworkInMenuBar, showNetworkPanel, showProcesses, showBatteryPanel, cpuWindow,
              topWidgetStyle, topWidgetWindow, netChartKind, refreshMode,
              autoCheckUpdates, autoDownloadUpdates, mode, manualPct, curve, rampUpPctPerSec, rampDownPctPerSec, deadbandPct,
-             chargeSchedules, menuBarHiding, menuBarAlwaysHidden, menuBarAutoHide, menuBarHotKey
+             chargeSchedules, menuBarHiding, menuBarAlwaysHidden, menuBarAutoHide, menuBarHotKey,
+             menuBarHiddenApps, menuBarAlwaysHiddenApps
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -193,6 +232,8 @@ extension OmniStatsConfig {
         cfg.menuBarAlwaysHidden = try c.decodeIfPresent(Bool.self, forKey: .menuBarAlwaysHidden) ?? cfg.menuBarAlwaysHidden
         cfg.menuBarAutoHide     = try c.decodeIfPresent(Int.self,  forKey: .menuBarAutoHide)     ?? cfg.menuBarAutoHide
         cfg.menuBarHotKey       = try? c.decodeIfPresent(MenuBarHotKey.self, forKey: .menuBarHotKey)
+        cfg.menuBarHiddenApps       = (try? c.decodeIfPresent([String].self, forKey: .menuBarHiddenApps))       ?? cfg.menuBarHiddenApps
+        cfg.menuBarAlwaysHiddenApps = (try? c.decodeIfPresent([String].self, forKey: .menuBarAlwaysHiddenApps)) ?? cfg.menuBarAlwaysHiddenApps
         self = cfg.validated()
     }
 
@@ -220,6 +261,21 @@ extension OmniStatsConfig {
         cfg.curve = points.count >= 2 ? points : Self.defaultCurve
         cfg.chargeSchedules = Array(chargeSchedules.filter(\.isValid).prefix(16))
         if !Self.menuBarAutoHideChoices.contains(menuBarAutoHide) { cfg.menuBarAutoHide = 15 }
+        func cleanAppIDs(_ raw: [String], excluding: Set<String> = []) -> [String] {
+            var seen = excluding
+            var out: [String] = []
+            for item in raw {
+                let id = item.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !id.isEmpty, !MenuBarLayout.isProtectedBundleID(id),
+                      seen.insert(id.lowercased()).inserted else { continue }
+                out.append(id)
+                if out.count == 256 { break }
+            }
+            return out.sorted()
+        }
+        cfg.menuBarAlwaysHiddenApps = cleanAppIDs(menuBarAlwaysHiddenApps)
+        cfg.menuBarHiddenApps = cleanAppIDs(menuBarHiddenApps,
+                                            excluding: Set(cfg.menuBarAlwaysHiddenApps.map { $0.lowercased() }))
         return cfg
     }
 }
