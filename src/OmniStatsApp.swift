@@ -27,12 +27,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsController: SettingsWindowController?
     private var scheduleRunner: ChargeScheduleRunner?
     // Called on the main thread, where the menu-bar manager lives.
-    lazy var menuBar = MenuBarManager(store: store) { [weak self] in
+    lazy var menuBar = MenuBarManager(store: store, anchor: { [weak self] in
         MainActor.assumeIsolated {
-            guard let window = self?.statusController?.statusItem.button?.window, let screen = window.screen else { return nil }
+            guard let window = self?.statusController?.statusItem.button?.window,
+                  window.frame.height > 0, let screen = window.screen else { return nil }
             return screen.frame.maxX - window.frame.minX
         }
-    }
+    })
     private var settingsObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -77,6 +78,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        menuBar.shutdown()
         store.flush()
         batteryHistory.flush()
         monitor.shutdown()

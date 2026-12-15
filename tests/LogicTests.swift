@@ -684,8 +684,69 @@ struct LogicTests {
               && !MenuBarLayout.isOrdered(toggle: 500, divider: 400, alwaysHidden: nil, usesAlwaysHidden: true)
               && !MenuBarLayout.isOrdered(toggle: nil, divider: 400, alwaysHidden: nil, usesAlwaysHidden: false),
               "A misplaced or missing divider must never hide ‹ itself")
-        check(MenuBarLayout.isSupported(majorVersion: 13) && MenuBarLayout.isSupported(majorVersion: 26)
-              && !MenuBarLayout.isSupported(majorVersion: 27), "Divider hiding is off on macOS 27")
+        check(MenuBarLayout.backend(majorVersion: 13) == .divider && MenuBarLayout.backend(majorVersion: 26) == .divider
+              && MenuBarLayout.backend(majorVersion: 27) == .allowlist, "macOS 27 switches to the native allowlist backend")
+        check(MenuBarLayout.isSupported(majorVersion: 13, allowlistAvailable: false)
+              && MenuBarLayout.isSupported(majorVersion: 26, allowlistAvailable: false)
+              && MenuBarLayout.isSupported(majorVersion: 27, allowlistAvailable: true)
+              && !MenuBarLayout.isSupported(majorVersion: 27, allowlistAvailable: false),
+              "macOS 27 support follows MenuBarClientCore availability")
+        check(MenuBarLayout.isInSystemApplications(bundlePath: "/Applications/OmniStats.app")
+              && !MenuBarLayout.isInSystemApplications(bundlePath: "/private/var/folders/x/AppTranslocation/1/d/OmniStats.app")
+              && !MenuBarLayout.isInSystemApplications(bundlePath: "/Users/x/Applications/OmniStats.app")
+              && !MenuBarLayout.isInSystemApplications(bundlePath: "/Users/x/git/OmniStats/dist/OmniStats.app"),
+              "macOS 27 allowlist requires /Applications without translocation")
+        check(MenuBarLayout.isProtectedBundleID("io.github.suool.omnistats", ownBundleID: nil)
+              && MenuBarLayout.isProtectedBundleID("com.apple.TextInputMenuAgent", ownBundleID: nil)
+              && MenuBarLayout.isProtectedBundleID("com.custom.host", ownBundleID: "com.custom.host")
+              && !MenuBarLayout.isProtectedBundleID("com.vendor.chat", ownBundleID: "io.github.suool.omnistats"),
+              "Apple agents and OmniStats itself are always protected")
+        let installedApps = [
+            "com.vendor.chat": "/Applications/Chat.app",
+            "com.vendor.chat.pro": "/Applications/ChatPro.app",
+            "com.vendor.visible": "/Applications/Visible.app",
+        ]
+        let runningProcs = [
+            MenuBarProcessInfo(bundleID: "com.vendor.chat", bundlePath: "/Applications/Chat.app"),
+            MenuBarProcessInfo(bundleID: "com.vendor.chat.loginhelper",
+                               bundlePath: "/Applications/Chat.app/Contents/Library/LoginItems/Helper.app", isAccessory: true),
+            MenuBarProcessInfo(bundleID: "com.vendor.chat.daemon", bundlePath: nil, isAccessory: true),
+            MenuBarProcessInfo(bundleID: "com.vendor.chat.pro", bundlePath: "/Applications/ChatPro.app"),
+            MenuBarProcessInfo(bundleID: "com.vendor.visible", bundlePath: "/Applications/Visible.app"),
+            MenuBarProcessInfo(bundleID: "com.apple.TextInputMenuAgent",
+                               bundlePath: "/System/Library/CoreServices/TextInputMenuAgent.app", isAccessory: true),
+        ]
+        let allowed = MenuBarLayout.allowedBundleIDs(
+            processes: runningProcs, installedTopLevelApps: installedApps,
+            excludedApps: ["com.vendor.chat", "com.apple.TextInputMenuAgent", "io.github.suool.omnistats"],
+            ownBundleID: "io.github.suool.omnistats")
+        check(allowed.contains("io.github.suool.omnistats")
+              && allowed.contains("com.apple.TextInputMenuAgent")
+              && allowed.contains("com.vendor.visible")
+              && allowed.contains("com.vendor.chat.pro")
+              && !allowed.contains("com.vendor.chat")
+              && !allowed.contains("com.vendor.chat.loginhelper")
+              && !allowed.contains("com.vendor.chat.daemon"),
+              "Hiding an app also hides its helpers, while sparing Apple agents, OmniStats and sibling top-level apps")
+        let candidates = MenuBarManager.buildCandidateApps(
+            processes: [
+                MenuBarProcessInfo(bundleID: "com.vendor.chat.loginhelper",
+                                   bundlePath: "/Applications/Chat.app/Contents/Library/LoginItems/Helper.app", isAccessory: true),
+                MenuBarProcessInfo(bundleID: "com.unlisted.renderer",
+                                   bundlePath: "/opt/Browser.app/Contents/Frameworks/Helper.app"),
+                MenuBarProcessInfo(bundleID: "com.standalone.bar", bundlePath: "/opt/BarTool.app", name: "BarTool", isAccessory: true),
+            ],
+            installed: [
+                .init(bundleID: "com.vendor.chat", name: "Chat", url: URL(fileURLWithPath: "/Applications/Chat.app")),
+                .init(bundleID: "com.vendor.idle", name: "IdleApp", url: URL(fileURLWithPath: "/Applications/IdleApp.app")),
+            ],
+            configuredIDs: ["com.gone.legacy"],
+            ownBundleID: "io.github.suool.omnistats")
+        check(candidates.map(\.bundleID) == ["com.standalone.bar", "com.vendor.chat", "com.gone.legacy", "com.vendor.idle"]
+              && candidates.first { $0.bundleID == "com.vendor.chat" }?.isRunning == true
+              && candidates.first { $0.bundleID == "com.vendor.chat" }?.isMenuBarUtility == true
+              && !candidates.contains { $0.bundleID == "com.unlisted.renderer" },
+              "Embedded menu-bar helpers credit their parent app; nested renderers stay out of the picker")
         let screens = [CGRect(x: 0, y: 0, width: 1728, height: 1117), CGRect(x: -1000, y: -178, width: 1000, height: 1600)]
         check(MenuBarLayout.pointerInMenuBar(CGPoint(x: 900, y: 1110), screens: screens)
               && MenuBarLayout.pointerInMenuBar(CGPoint(x: -500, y: 1410), screens: screens)
@@ -703,6 +764,88 @@ struct LogicTests {
         check(!oldConfig.menuBarHiding && oldConfig.menuBarHotKey == nil, "Menu-bar hiding stays off until opted in")
         check((try? JSONDecoder().decode(OmniStatsConfig.self, from: Data(#"{"menuBarHotKey":42}"#.utf8)))?.menuBarHotKey == nil,
               "A malformed shortcut does not break the config")
+        var placementCfg = OmniStatsConfig()
+        placementCfg.setMenuBarPlacement(.hidden, for: "com.vendor.a")
+        placementCfg.setMenuBarPlacement(.alwaysHidden, for: "com.vendor.b")
+        placementCfg.setMenuBarPlacement(.hidden, for: "com.apple.TextInputMenuAgent")
+        placementCfg.setMenuBarPlacement(.alwaysHidden, for: "io.github.suool.omnistats")
+        check(placementCfg.menuBarPlacement(for: "com.vendor.a") == .hidden
+              && placementCfg.menuBarPlacement(for: "com.vendor.b") == .alwaysHidden
+              && placementCfg.menuBarPlacement(for: "com.apple.TextInputMenuAgent") == .shown
+              && placementCfg.menuBarPlacement(for: "io.github.suool.omnistats") == .shown,
+              "Protected bundle IDs cannot be placed into hidden sets")
+        placementCfg.setMenuBarPlacement(.alwaysHidden, for: "com.vendor.a")
+        check(placementCfg.menuBarHiddenApps.isEmpty && placementCfg.menuBarAlwaysHiddenApps == ["com.vendor.a", "com.vendor.b"],
+              "Moving an app to always-hidden removes it from hidden")
+        let overlapJSON = #"{"menuBarHiddenApps":["com.vendor.a","com.vendor.b","com.apple.finder"],"menuBarAlwaysHiddenApps":["com.vendor.b","io.github.suool.omnistats"]}"#
+        let overlapCfg = try! JSONDecoder().decode(OmniStatsConfig.self, from: Data(overlapJSON.utf8))
+        check(overlapCfg.menuBarHiddenApps == ["com.vendor.a"] && overlapCfg.menuBarAlwaysHiddenApps == ["com.vendor.b"],
+              "Decoded hidden app lists drop protected IDs and keep hidden vs always-hidden disjoint")
+
+        final class MockAllowlistDriver: MenuBarAllowlistDriver {
+            var isAvailable = true
+            var succeeds = true
+            var activeAllowed: Set<String>?
+            var applyCalls = 0
+            var resetCalls = 0
+            func apply(allowedBundleIDs: Set<String>?, completion: @escaping (Bool) -> Void) {
+                applyCalls += 1
+                activeAllowed = succeeds ? allowedBundleIDs : nil
+                completion(succeeds)
+            }
+            func reset() {
+                resetCalls += 1
+                activeAllowed = nil
+            }
+        }
+        let mbSuite = "OmniStats.MenuBarTests.\(UUID().uuidString)"
+        let mbDefaults = UserDefaults(suiteName: mbSuite)!
+        defer { mbDefaults.removePersistentDomain(forName: mbSuite) }
+        let mbStore = ConfigStore(defaults: mbDefaults)
+        let mockDriver = MockAllowlistDriver()
+        var installedInApps = false
+        let mbManager = MenuBarManager(
+            store: mbStore, defaults: mbDefaults, backend: .allowlist, driver: mockDriver,
+            isInstalled: { installedInApps },
+            environment: {
+                (processes: [
+                    MenuBarProcessInfo(bundleID: "com.vendor.hidden", bundlePath: "/Applications/Hidden.app"),
+                    MenuBarProcessInfo(bundleID: "com.vendor.always", bundlePath: "/Applications/Always.app"),
+                    MenuBarProcessInfo(bundleID: "com.vendor.shown", bundlePath: "/Applications/Shown.app"),
+                ],
+                 installed: [
+                    .init(bundleID: "com.vendor.hidden", name: "Hidden", url: URL(fileURLWithPath: "/Applications/Hidden.app")),
+                    .init(bundleID: "com.vendor.always", name: "Always", url: URL(fileURLWithPath: "/Applications/Always.app")),
+                    .init(bundleID: "com.vendor.shown", name: "Shown", url: URL(fileURLWithPath: "/Applications/Shown.app")),
+                 ])
+            },
+            createsStatusItems: false)
+        mbStore.config.setMenuBarPlacement(.hidden, for: "com.vendor.hidden")
+        mbStore.config.setMenuBarPlacement(.alwaysHidden, for: "com.vendor.always")
+        mbStore.config.menuBarHiding = true
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        check(mbManager.needsApplicationsFolder && mockDriver.activeAllowed == nil,
+              "Running outside /Applications warns and never activates an allowlist assertion")
+        installedInApps = true
+        mbManager.collapse()
+        check(!mbManager.needsApplicationsFolder && !mbManager.expanded
+              && mockDriver.activeAllowed?.contains("com.vendor.shown") == true
+              && mockDriver.activeAllowed?.contains("com.vendor.hidden") == false
+              && mockDriver.activeAllowed?.contains("com.vendor.always") == false,
+              "Collapsed state hides both hidden and always-hidden apps")
+        mbManager.toggleExpanded(all: false)
+        check(mbManager.expanded && !mbManager.expandedAll
+              && mockDriver.activeAllowed?.contains("com.vendor.hidden") == true
+              && mockDriver.activeAllowed?.contains("com.vendor.always") == false,
+              "Normal expand reveals hidden apps while keeping always-hidden apps tucked away")
+        mbManager.toggleExpanded(all: true)
+        check(mbManager.expanded && mbManager.expandedAll && mockDriver.activeAllowed == nil,
+              "Option-expand releases the assertion so always-hidden apps appear too")
+        mbManager.toggleExpanded(all: true)
+        check(!mbManager.expanded && mockDriver.activeAllowed?.contains("com.vendor.hidden") == false,
+              "A second option-toggle collapses back")
+        mbManager.shutdown()
+        check(mockDriver.activeAllowed == nil, "Shutdown releases any active allowlist assertion")
 
         let desktop = BatterySampler(isPresent: false, read: { charging })
         desktop.setSamplingInterval(5)

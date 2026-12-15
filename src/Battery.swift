@@ -101,7 +101,11 @@ extension BatterySnapshot {
 // which also carries large per-cell tables.
 final class BatteryReader {
     private var service: io_registry_entry_t = 0
-    deinit { if service != 0 { IOObjectRelease(service) } }
+    private var packService: io_registry_entry_t = 0
+    deinit {
+        if service != 0 { IOObjectRelease(service) }
+        if packService != 0 { IOObjectRelease(packService) }
+    }
 
     static var isPresent: Bool {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
@@ -120,19 +124,55 @@ final class BatteryReader {
         return service
     }
 
+    private var packEntry: io_registry_entry_t {
+        if packService == 0 {
+            packService = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBatteryPack"))
+        }
+        return packService
+    }
+
     // Only the requested keys; nil when none of them could be read.
+    // macOS 27 moved raw/design/nominal capacities into BatteryData and cell
+    // temperature into AppleSmartBatteryPack.BatteryData; fall back only when
+    // top-level keys are absent so single-key UpdateTime checks stay fast.
     func read(_ keys: [String]) -> [String: Any]? {
         let service = entry
         guard service != 0 else { return nil }
         var registry: [String: Any] = [:]
+        var missing: [String] = []
         for key in keys {
             if let value = IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() {
                 registry[key] = value
+            } else {
+                missing.append(key)
+            }
+        }
+        if !missing.isEmpty,
+           let data = IORegistryEntryCreateCFProperty(service, "BatteryData" as CFString, kCFAllocatorDefault, 0)?
+               .takeRetainedValue() as? [String: Any] {
+            missing.removeAll { key in
+                guard let value = data[key] else { return false }
+                registry[key] = value
+                return true
+            }
+        }
+        if !missing.isEmpty {
+            let pack = packEntry
+            if pack != 0 {
+                if let data = IORegistryEntryCreateCFProperty(pack, "BatteryData" as CFString, kCFAllocatorDefault, 0)?
+                    .takeRetainedValue() as? [String: Any] {
+                    for key in missing {
+                        if let value = data[key] { registry[key] = value }
+                    }
+                } else {
+                    IOObjectRelease(pack); packService = 0
+                }
             }
         }
         guard !registry.isEmpty else {
             // A terminated entry reads as empty; look it up again next time.
             IOObjectRelease(service); self.service = 0
+            if packService != 0 { IOObjectRelease(packService); packService = 0 }
             return nil
         }
         return registry
