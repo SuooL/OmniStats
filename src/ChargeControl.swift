@@ -2,7 +2,7 @@ import Foundation
 
 // Charge-control state as reported by the helper's BSTATUS command.
 struct ChargeControlStatus: Equatable {
-    enum Backend: String { case none, chte, ch0bc }
+    enum Backend: String { case none, chte, ch0bc, powerui }
     var backend: Backend
     var settings: ChargeLimitSettings
     var topUp: Bool
