@@ -47,6 +47,15 @@ static int testFindConflict(char *name, size_t size) { strlcpy(name,testConflict
 static int testPowerMode=1, powerModeReads, lowPowerWrites, failPowerMode;
 static int testReadPowerMode(void) { powerModeReads++; return failPowerMode ? -1 : testPowerMode; }
 static int testWriteLowPower(int on) { lowPowerWrites++; if(failPowerMode) return -1; testPowerMode=on; return 0; }
+static int hasPowerUI=0, testPowerUILimit=100, powerUIReads, powerUIWrites, failPowerUI;
+static int testProbePowerUI(void) { return hasPowerUI; }
+static int testReadPowerUILimit(void) { powerUIReads++; return testPowerUILimit; }
+static int testWritePowerUILimit(int target) {
+    powerUIWrites++;
+    if(failPowerUI || target < POWERUI_MIN_SOC || target > 100) return -1;
+    testPowerUILimit = target;
+    return 0;
+}
 static void command(int fd, int reader, const char *line, char *reply, size_t size) {
     assert(handleLine(fd,line)==0);
     ssize_t count=read(reader,reply,size-1);
@@ -102,6 +111,7 @@ int main(void) {
     gBatteryConfigPath=configPath;
     gReadBattery=testReadBattery; gFindConflict=testFindConflict;
     gReadPowerMode=testReadPowerMode; gWriteLowPower=testWriteLowPower;
+    gProbePowerUI=testProbePowerUI; gReadPowerUILimit=testReadPowerUILimit; gWritePowerUILimit=testWritePowerUILimit;
     BatteryConfig on={1,80,5,0,0}, off=on; off.enabled=0;
     BatteryConfig full=on; full.limit=100;
     assert(batteryShouldInhibit(on,(BatteryReading){1,80,1},0,0)==1);
@@ -122,11 +132,14 @@ int main(void) {
     }
 
     assert(probeBatteryBackend()==BatteryBackendCHTE);
-    failBatteryWrites=1; assert(probeBatteryBackend()==BatteryBackendNone); failBatteryWrites=0;
+    failBatteryWrites=1; assert(probeBatteryBackend()==BatteryBackendNone);
+    hasPowerUI=1; assert(probeBatteryBackend()==BatteryBackendPowerUI); hasPowerUI=0;
+    failBatteryWrites=0;
     hasCHTE=0; hasCH0=1; assert(probeBatteryBackend()==BatteryBackendCH0BC);
     gBackend=BatteryBackendCH0BC; assert(writeInhibit(gBackend,1)==0 && ch0b==2 && ch0c==2 && readInhibit(gBackend)==1);
     assert(writeInhibit(gBackend,0)==0 && ch0b==0 && ch0c==0);
     hasCH0=0; assert(probeBatteryBackend()==BatteryBackendNone);
+    hasPowerUI=1; assert(probeBatteryBackend()==BatteryBackendPowerUI); hasPowerUI=0;
     hasCHTE=1;
 
     gBackend=BatteryBackendCHTE; gInhibited=0; gBattery=off; batteryWrites=0;
@@ -298,11 +311,77 @@ int main(void) {
     gBatteryStopping=0; gCalPhase=CalIdle; gLowPowerChecked=0;
     gBattery=on; gCalResult=0; gAdapterSupported=0;
 
+    // PowerUIAgent backend (macOS 27+ / locked-SMC firmware): preserves prior native
+    // System Settings limit, holds pass-through without forced AC draining, supports
+    // <80 % limits, sailing ratchet, heat protection, Top Up, calibration and crash restore.
+    gBackend=BatteryBackendPowerUI; gBattery=off; gInhibited=0; gHeatHeld=0; gTopUp=0;
+    gPowerUIOwned=0; gPowerUISavedLimit=100; gPowerUITarget=-1; gPowerUIHold=0;
+    testPowerUILimit=85; powerUIReads=0; powerUIWrites=0; failPowerUI=0;
+    testReading=(BatteryReading){1,60,1,1,3000,1,0};
+    batteryTick(); assert(powerUIReads==0 && powerUIWrites==0 && !gPowerUIOwned && testPowerUILimit==85);
+    BatteryConfig puiOn={1,70,5,0,0,1,40,0,0};
+    gBattery=puiOn; batteryTick();
+    assert(gPowerUIOwned && gPowerUISavedLimit==85 && testPowerUILimit==70 && !gInhibited && powerUIReads==1 && powerUIWrites==1);
+    batteryTick(); assert(powerUIWrites==1);  // steady charging writes nothing
+    // Reaching 70 % marks inhibited without rewriting the already-active 70 % ceiling.
+    testReading.percent=70; testReading.charging=0; batteryTick();
+    assert(gInhibited==1 && testPowerUILimit==70 && powerUIWrites==1);
+    // Sailing 70 % -> 65 % ratchets the ceiling down with the battery so powerd neither
+    // tops back up to 70 % nor force-drains to 65 %; a 1 % gauge bounce never creeps up.
+    testReading.percent=68; batteryTick(); assert(gInhibited==1 && testPowerUILimit==68 && powerUIWrites==2);
+    testReading.percent=69; batteryTick(); assert(gInhibited==1 && testPowerUILimit==68 && powerUIWrites==2);
+    testReading.percent=66; batteryTick(); assert(gInhibited==1 && testPowerUILimit==66 && powerUIWrites==3);
+    testReading.percent=65; batteryTick(); assert(gInhibited==0 && testPowerUILimit==70 && powerUIWrites==4);
+    // Plugging in above the limit without auto-discharge holds pass-through at 92 %;
+    // enabling auto-discharge lowers the ceiling to 70 %.
+    testReading.percent=92; batteryTick(); assert(gInhibited==1 && testPowerUILimit==92);
+    gBattery.autoDischarge=1; batteryTick(); assert(gInhibited==1 && testPowerUILimit==70);
+    gBattery.autoDischarge=0; gPowerUIHold=0;
+    // Heat protection at 55 % pauses on pass-through at 55 %, even during Top Up.
+    testReading.percent=55; testReading.temperature=4100; gTopUp=1;
+    batteryTick(); assert(gHeatHeld && gInhibited && testPowerUILimit==55);
+    testReading.temperature=3650; batteryTick(); assert(!gHeatHeld && !gInhibited && testPowerUILimit==100);
+    acw=0xff; testReading.external=0; batteryTick(); assert(!gTopUp && testPowerUILimit==70); acw=0x04; testReading.external=1;
+    // Unreadable battery resolves towards charging (100 %) without forgetting saved 85 %.
+    testReading.valid=0; batteryTick(); assert(!gInhibited && testPowerUILimit==100 && gPowerUIOwned && gPowerUISavedLimit==85);
+    testReading.valid=1; batteryTick(); assert(testPowerUILimit==70);
+    // Sleep-stop pauses at current charge before sleep; wake restores the 70 % target.
+    gBattery.sleepStop=1; batteryWillSleep(); assert(gInhibited && testPowerUILimit==55);
+    batteryTick(); assert(!gInhibited && testPowerUILimit==70);
+    // Conflict stands back and invalidates cached target so external edits are overwritten after quit.
+    strlcpy(testConflict,"ChargeSurf",sizeof(testConflict));
+    testPowerUILimit=60; int beforeConflictWrites=powerUIWrites;
+    batteryTick(); assert(powerUIWrites==beforeConflictWrites && testPowerUILimit==60);
+    testConflict[0]=0; batteryTick(); assert(testPowerUILimit==70);
+    // Calibration charging lifts MCL to 100 % and restores afterwards.
+    gCalPhase=CalCharge1; gCalPhaseStart=wallClock(); batteryTick(); assert(testPowerUILimit==100 && !gInhibited);
+    gCalPhase=CalIdle; batteryTick(); assert(testPowerUILimit==70);
+    // Failed release keeps gPowerUIOwned active and retries on the next tick.
+    gBattery=off; failPowerUI=1; batteryTick();
+    assert(gWriteFailed && gPowerUIOwned && batteryActive() && testPowerUILimit==70);
+    failPowerUI=0; batteryTick();
+    assert(!gWriteFailed && !gPowerUIOwned && testPowerUILimit==85 && !batteryActive());
+    // Crash recovery: persisted ownership restores the user's native limit after restart.
+    testPowerUILimit=62; gPowerUIOwned=1; gPowerUISavedLimit=90; saveBatteryConfig(off);
+    gPowerUIOwned=0; gPowerUISavedLimit=100; loadBatteryConfig();
+    assert(gPowerUIOwned && gPowerUISavedLimit==90 && batteryActive());
+    batteryTick(); assert(!gPowerUIOwned && testPowerUILimit==90 && !batteryActive());
+    // Exit release hands PowerUI back to the user's saved native limit.
+    testPowerUILimit=85; gBattery=puiOn; batteryTick(); assert(gPowerUIOwned && testPowerUILimit==70);
+    batteryRelease(); assert(!gPowerUIOwned && testPowerUILimit==85 && gBatteryStopping);
+    gBatteryStopping=0; gBackend=BatteryBackendCHTE;
+
     gBattery=kBatteryDefaults; testReading=(BatteryReading){1,70,1};
     assert(socketpair(AF_UNIX,SOCK_STREAM,0,pair)==0);
     char reply[1024];
+    command(pair[0],pair[1],"VERSION",reply,sizeof(reply)); assert(!strcmp(reply,"OK 9\n"));
     command(pair[0],pair[1],"BSET enabled=1 limit=70 sailing=3 heatlimit=45",reply,sizeof(reply)); assert(!strcmp(reply,"OK\n"));
     command(pair[0],pair[1],"BSET heatlimit=40",reply,sizeof(reply)); assert(!strcmp(reply,"OK\n"));
+    // Raising the limit above current charge while paused in the sailing band resumes charging at once.
+    testReading.percent=72;
+    command(pair[0],pair[1],"BSET limit=75 sailing=10",reply,sizeof(reply)); assert(!strcmp(reply,"OK\n") && !gInhibited);
+    testReading.percent=70;
+    command(pair[0],pair[1],"BSET limit=70 sailing=3",reply,sizeof(reply)); assert(!strcmp(reply,"OK\n") && gInhibited);
     command(pair[0],pair[1],"BSET limit=10",reply,sizeof(reply)); assert(!strcmp(reply,"ERR args\n") && gBattery.limit==70);
     gBattery=kBatteryDefaults; loadBatteryConfig();
     assert(gBattery.enabled==1 && gBattery.limit==70 && gBattery.sailing==3 && gBattery.heatLimit==40);

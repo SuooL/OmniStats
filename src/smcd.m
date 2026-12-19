@@ -1,4 +1,4 @@
-// Privileged fan and battery helper, protocol 8. Only SET/HB renew the manual-mode
+// Privileged fan and battery helper, protocol 9. Only SET/HB renew the manual-mode
 // watchdog; PING, VERSION, battery commands and malformed traffic cannot keep
 // stale fan control alive. A certificate-signed helper only serves the app
 // signed by that same certificate.
@@ -7,6 +7,10 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <IOKit/IOMessage.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#import <dlfcn.h>
+#import <notify.h>
 #import <libproc.h>
 #import <pthread.h>
 #import <sys/socket.h>
@@ -155,7 +159,7 @@ static int sendReply(int fd, const char *reply) {
 // The policy runs here rather than in the app, so it keeps working after the app
 // quits and around sleep. Doubt resolves towards charging: an unreadable battery,
 // another charge manager or helper exit all allow charging again.
-typedef enum { BatteryBackendNone = 0, BatteryBackendCHTE, BatteryBackendCH0BC } BatteryBackend;
+typedef enum { BatteryBackendNone = 0, BatteryBackendCHTE, BatteryBackendCH0BC, BatteryBackendPowerUI } BatteryBackend;
 // ledMode: 0 leaves the MagSafe LED to macOS, 1 shows charging (orange) or not
 // (green), 2 turns it off. heatLimit is in °C.
 // autoDischarge runs a plugged-in Mac from its battery down to the limit.
@@ -178,6 +182,9 @@ static BatteryConfig gBattery = {0, 80, 5, 0, 0, 0, 40, 0, 0};
 #define CAL_HOLD_SEC 3600
 #define CAL_CHARGE_MAX_SEC (6 * 3600)
 #define CAL_DISCHARGE_MAX_SEC (24 * 3600)  // 100 % -> 15 % takes most of a day at light load
+#define POWERUI_DOMAIN CFSTR("com.apple.smartcharging.topoffprotection")
+#define POWERUI_MIN_SOC 10
+#define POWERUI_MAX_SOC 99
 enum { CalIdle = 0, CalCharge1, CalHold1, CalDischarge, CalCharge2, CalHold2, CalToLimit };
 static int gAdapterSupported = 0;
 static int gAdapterCut = 0;         // what we wrote to CHIE
@@ -187,7 +194,11 @@ static int gCalPhase = CalIdle;
 static double gCalPhaseStart = 0;   // wall clock, survives sleep and restarts
 static int gCalResult = 0;          // 0 none, 1 finished, 2 stopped early
 static BatteryBackend gBackend = BatteryBackendNone;
-static int gInhibited = 0;      // what the SMC holds: read at start, then our own writes
+static int gInhibited = 0;      // what the SMC/PowerUI holds: read at start, then our own writes
+static int gPowerUIOwned = 0;       // we changed PowerUI MCL and owe gPowerUISavedLimit back (persisted)
+static int gPowerUISavedLimit = 100; // user's native MCL limit before we took over (persisted)
+static int gPowerUITarget = -1;     // last MCL target (10..100) we applied; -1 forces the next write
+static int gPowerUIHold = 0;        // ratcheted hold SoC while continuously inhibited on PowerUI
 static int gTopUp = 0;          // charge past the limit until the adapter is removed
 static int gWriteFailed = 0;
 static int gHeatHeld = 0;       // heat protection is holding charging off
@@ -276,6 +287,36 @@ static int batteryDischargeTarget(BatteryConfig c, BatteryReading r, int manualT
 static int batteryWantsCut(BatteryReading r, int target) {
     return r.valid && r.plugged && target >= DISCHARGE_FLOOR && r.percent > target;
 }
+static int clampPowerUISoC(int value) {
+    return value < POWERUI_MIN_SOC ? POWERUI_MIN_SOC : (value > POWERUI_MAX_SOC ? POWERUI_MAX_SOC : value);
+}
+// Target SoC for macOS's PowerUIAgent (com.apple.smartcharging.topoffprotection):
+// 0 hands MCL back to the user's saved native setting, 10..99 enforces an active
+// ceiling, and 100 disables MCL so charging can reach full (Top Up, calibration,
+// or an unreadable battery). PowerUIAgent sets chargeSocLimitDrain = 1, so a target
+// below the current charge drains a plugged-in battery; holding at the current
+// percentage (ratcheted down so it never creeps up) pauses charging on adapter
+// pass-through power without draining unless a discharge is active.
+static int batteryPowerUITarget(BatteryConfig c, BatteryReading r, int topUp, int calPhase,
+                                int wantInhibit, int dischargeTarget, int *holdInOut) {
+    if(!r.valid) { *holdInOut = 0; return 100; }
+    if(wantInhibit) {
+        if(dischargeTarget > 0) {
+            int target = clampPowerUISoC(dischargeTarget);
+            *holdInOut = target;
+            return target;
+        }
+        int current = clampPowerUISoC(r.percent);
+        int hold = (*holdInOut > 0 && *holdInOut < current) ? *holdInOut : current;
+        *holdInOut = hold;
+        return hold;
+    }
+    *holdInOut = 0;
+    if(calibrationCharging(calPhase)) return 100;
+    if(!c.enabled) return 0;
+    if(topUp || c.limit >= 100) return 100;
+    return clampPowerUISoC(c.limit);
+}
 // "key=value ..." with every key optional; the update applies only if all of it is valid.
 static int parseBatterySet(const char *arguments, BatteryConfig *config) {
     BatteryConfig c = *config;
@@ -326,13 +367,136 @@ static int writeInhibit(BatteryBackend backend, int inhibit) {
     }
     return -1;
 }
+static void invalidatePowerUIClient(id client) {
+    SEL connSel = sel_registerName("connection"), invSel = sel_registerName("invalidate");
+    if(client && [client respondsToSelector:connSel]) {
+        id conn = ((id (*)(id, SEL))objc_msgSend)(client, connSel);
+        if(conn && [conn respondsToSelector:invSel]) ((void (*)(id, SEL))objc_msgSend)(conn, invSel);
+    }
+}
+static id createPowerUIClient(void) {
+    void *handle = dlopen("/System/Library/PrivateFrameworks/PowerUI.framework/PowerUI", RTLD_LAZY);
+    Class cls = handle ? objc_getClass("PowerUISmartChargeClient") : Nil;
+    SEL initSel = sel_registerName("initWithClientName:");
+    if(!cls || ![cls instancesRespondToSelector:initSel]) return nil;
+    return ((id (*)(id, SEL, id))objc_msgSend)([cls alloc], initSel, @"com.omnistats.smcd");
+}
+// Read-only probe for macOS 26.4+ / 27+ PowerUIAgent manual charge limiting, used
+// when newer firmware rejects direct SMC writes to CHTE / CH0B / CH0C.
+static int probePowerUIBackend(void) {
+    io_service_t battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
+    if(!battery) return 0;
+    IOObjectRelease(battery);
+    if(access("/usr/libexec/PowerUIAgent", X_OK) != 0) return 0;
+    id client = createPowerUIClient();
+    SEL asyncSel = sel_registerName("isMCLSupportedWithHandler:");
+    if(client && [client respondsToSelector:asyncSel]) {
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block int supported = -1;
+        void (^handler)(BOOL, NSError *) = ^(BOOL value, NSError *error) {
+            if(!error) supported = value ? 1 : 0;
+            dispatch_semaphore_signal(done);
+        };
+        ((void (*)(id, SEL, id))objc_msgSend)(client, asyncSel, handler);
+        long waited = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+        invalidatePowerUIClient(client);
+        if(waited == 0 && supported >= 0) return supported;
+    } else {
+        invalidatePowerUIClient(client);
+    }
+    void *mg = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_LAZY);
+    BOOL (*mgBool)(CFStringRef) = mg ? (BOOL (*)(CFStringRef))dlsym(mg, "MGGetBoolAnswer") : NULL;
+    return mgBool && mgBool(CFSTR("DeviceSupports80ChargeLimit")) ? 1 : 0;
+}
+static int readPowerUINativeLimit(void) {
+    CFPreferencesAppSynchronize(POWERUI_DOMAIN);
+    CFPropertyListRef state = CFPreferencesCopyAppValue(CFSTR("MCLFeatureState"), POWERUI_DOMAIN);
+    CFPropertyListRef value = CFPreferencesCopyAppValue(CFSTR("mclLimitValue"), POWERUI_DOMAIN);
+    int enabled = 0, limit = 100;
+    if(state && CFGetTypeID(state) == CFNumberGetTypeID())
+        CFNumberGetValue((CFNumberRef)state, kCFNumberIntType, &enabled);
+    if(value && CFGetTypeID(value) == CFNumberGetTypeID())
+        CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, &limit);
+    if(state) CFRelease(state);
+    if(value) CFRelease(value);
+    return (enabled != 0 && limit >= POWERUI_MIN_SOC && limit <= POWERUI_MAX_SOC) ? limit : 100;
+}
+static int setPowerUIClientLimit(int target) {
+    if(target < 80 || target > 100) return -1;
+    id client = createPowerUIClient();
+    SEL setSel = sel_registerName("setMCLLimit:withHandler:");
+    if(!client || ![client respondsToSelector:setSel]) { invalidatePowerUIClient(client); return -1; }
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block BOOL ok = NO;
+    void (^handler)(BOOL, NSError *) = ^(BOOL success, NSError *error) {
+        (void)error;
+        ok = success;
+        dispatch_semaphore_signal(done);
+    };
+    ((void (*)(id, SEL, unsigned char, id))objc_msgSend)(client, setSel, (unsigned char)target, handler);
+    long waited = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+    invalidatePowerUIClient(client);
+    return (waited == 0 && ok) ? 0 : -1;
+}
+static void terminatePowerUIAgent(void) {
+    int capacity = proc_listallpids(NULL, 0);
+    if(capacity <= 0) return;
+    capacity += 32;
+    pid_t *pids = calloc((size_t)capacity, sizeof(pid_t));
+    if(!pids) return;
+    int count = proc_listallpids(pids, capacity * (int)sizeof(pid_t));
+    pid_t targetPid = 0;
+    for(int i = 0; i < count; i++) {
+        char path[PROC_PIDPATHINFO_MAXSIZE];
+        if(pids[i] <= 0 || proc_pidpath(pids[i], path, sizeof(path)) <= 0) continue;
+        if(!strcmp(path, "/usr/libexec/PowerUIAgent")) {
+            kill(pids[i], SIGTERM);
+            targetPid = pids[i];
+        }
+    }
+    free(pids);
+    for(int step = 0; targetPid > 0 && step < 25; step++) {
+        if(kill(targetPid, 0) != 0 && errno == ESRCH) break;
+        usleep(10000);
+    }
+}
+static int writePowerUILimit(int target) {
+    if(target < POWERUI_MIN_SOC || target > 100) return -1;
+    int wasEnabled = readPowerUINativeLimit() < 100;
+    int enable = target < 100 ? 1 : 0;
+    int xpcApplied = 0;
+    if((target >= 80 && target <= 99) || (target == 100 && wasEnabled))
+        xpcApplied = setPowerUIClientLimit(target) == 0;
+    NSDate *now = [NSDate date];
+    // PowerUIAgent resets mclLimitValue to 80 on first load if initialChargeLimitSetDate is absent.
+    if(enable) {
+        CFPropertyListRef initial = CFPreferencesCopyAppValue(CFSTR("initialChargeLimitSetDate"), POWERUI_DOMAIN);
+        if(initial) CFRelease(initial);
+        else CFPreferencesSetAppValue(CFSTR("initialChargeLimitSetDate"), (__bridge CFDateRef)now, POWERUI_DOMAIN);
+        CFPreferencesSetAppValue(CFSTR("mostRecentChargeLimitSetDate"), (__bridge CFDateRef)now, POWERUI_DOMAIN);
+    }
+    CFPreferencesSetAppValue(CFSTR("MCLFeatureState"), (__bridge CFNumberRef)@(enable), POWERUI_DOMAIN);
+    CFPreferencesSetAppValue(CFSTR("mclLimitValue"), (__bridge CFNumberRef)@(target), POWERUI_DOMAIN);
+    CFPreferencesSetAppValue(CFSTR("MCLTempDisabledUntilDate"), NULL, POWERUI_DOMAIN);
+    CFPreferencesSetAppValue(CFSTR("MCLOverridenUntilDate"), NULL, POWERUI_DOMAIN);
+    if(!CFPreferencesAppSynchronize(POWERUI_DOMAIN)) return -1;
+    if(!xpcApplied && !(target == 100 && !wasEnabled)) terminatePowerUIAgent();
+    notify_post("com.apple.smartcharging.defaultschanged");
+    return 0;
+}
+static int (*gProbePowerUI)(void) = probePowerUIBackend;
+static int (*gReadPowerUILimit)(void) = readPowerUINativeLimit;
+static int (*gWritePowerUILimit)(int) = writePowerUILimit;
+
 // Writing each key's current value back proves this firmware accepts our writes
-// without changing anything. Newer firmware rejects them as not privileged.
+// without changing anything. Newer firmware rejects them as not privileged, so
+// fall back to macOS's native PowerUIAgent smart-charging policy when supported.
 static BatteryBackend probeBatteryBackend(void) {
     unsigned char b[32], c[32]; unsigned int size = 0, type = 0;
     if(smcReadBytes("CHTE", b, &size, &type) == 4 && smcWriteBytes("CHTE", b, 4) == 0) return BatteryBackendCHTE;
     if(smcReadBytes("CH0B", b, &size, &type) == 1 && smcReadBytes("CH0C", c, &size, &type) == 1
        && smcWriteBytes("CH0B", b, 1) == 0 && smcWriteBytes("CH0C", c, 1) == 0) return BatteryBackendCH0BC;
+    if(gProbePowerUI()) return BatteryBackendPowerUI;
     return BatteryBackendNone;
 }
 
@@ -394,7 +558,11 @@ static int readBatteryRegistry(BatteryReading *out) {
 }
 // Another charge manager writes the same keys; stand back while one runs.
 static int findBatteryConflict(char *name, size_t size) {
-    static const char *prefixes[][2] = {{"com.apphousekitchen.aldente", "AlDente"}, {"me.mhaeuser.batteryd", "Battery-Toolkit"}};
+    static const char *prefixes[][2] = {
+        {"com.apphousekitchen.aldente", "AlDente"},
+        {"me.mhaeuser.batteryd", "Battery-Toolkit"},
+        {"chargesurfd", "ChargeSurf"},
+    };
     int capacity = proc_listallpids(NULL, 0);
     if(capacity <= 0) return 0;
     capacity += 32;
@@ -521,6 +689,11 @@ static void loadBatteryConfig(void) {
             gCalPhase = phase; gCalPhaseStart = [started doubleValue];
         }
         gLowPowerOverridden = readConfigValue(saved, @"lowPowerRestore", 0) == 1;
+        gPowerUIOwned = readConfigValue(saved, @"powerUIOwned", 0) == 1;
+        int savedLimit = readConfigValue(saved, @"powerUISavedLimit", 100);
+        gPowerUISavedLimit = (savedLimit >= POWERUI_MIN_SOC && savedLimit <= 100) ? savedLimit : 100;
+    } else {
+        gLowPowerOverridden = 0; gPowerUIOwned = 0; gPowerUISavedLimit = 100;
     }
     gBattery = batteryConfigValid(c) ? c : kBatteryDefaults;
 }
@@ -532,7 +705,8 @@ static int saveBatteryConfig(BatteryConfig c) {
                              @"sleepStop": @(c.sleepStop), @"stayAwake": @(c.stayAwake),
                              @"heatProtect": @(c.heatProtect), @"heatLimit": @(c.heatLimit), @"ledMode": @(c.ledMode),
                              @"autoDischarge": @(c.autoDischarge), @"calibrationPhase": @(gCalPhase),
-                             @"calibrationStarted": @(gCalPhaseStart), @"lowPowerRestore": @(gLowPowerOverridden)};
+                             @"calibrationStarted": @(gCalPhaseStart), @"lowPowerRestore": @(gLowPowerOverridden),
+                             @"powerUIOwned": @(gPowerUIOwned), @"powerUISavedLimit": @(gPowerUISavedLimit)};
     return [values writeToURL:[NSURL fileURLWithPath:path] error:nil] ? 0 : -1;
 }
 
@@ -575,8 +749,33 @@ static void batteryApplyLed(void) {
 }
 // Something to enforce or to hand back; otherwise ticks cost nothing.
 static int batteryActive(void) {
-    return gBattery.enabled || gInhibited || gBattery.ledMode != 0 || gLedOwned
+    return gBattery.enabled || gInhibited || gPowerUIOwned || gBattery.ledMode != 0 || gLedOwned
         || gAdapterCut || gDischargeTarget || gCalPhase != CalIdle || gLowPowerOverridden;
+}
+static void batteryApplyPowerUI(int desired, int wantInhibit) {
+    if(desired == 0) {
+        gPowerUIHold = 0;
+        if(!gPowerUIOwned) { gInhibited = 0; gPowerUITarget = -1; return; }
+        int restore = (gPowerUISavedLimit >= POWERUI_MIN_SOC && gPowerUISavedLimit <= 100) ? gPowerUISavedLimit : 100;
+        gWriteFailed = gWritePowerUILimit(restore) != 0;
+        if(!gWriteFailed) {
+            gPowerUIOwned = 0; gPowerUITarget = -1; gInhibited = 0;
+            saveBatteryConfig(gBattery);
+        }
+        return;
+    }
+    if(!gLastReading.valid && !gPowerUIOwned) { gInhibited = 0; return; }
+    if(!gPowerUIOwned) {
+        int current = gReadPowerUILimit();
+        gPowerUISavedLimit = (current >= POWERUI_MIN_SOC && current <= 100) ? current : 100;
+        gPowerUIOwned = 1;
+        saveBatteryConfig(gBattery);
+    }
+    if(desired != gPowerUITarget) {
+        gWriteFailed = gWritePowerUILimit(desired) != 0;
+        if(!gWriteFailed) gPowerUITarget = desired;
+    }
+    if(!gWriteFailed) gInhibited = wantInhibit;
 }
 static void setCalibrationPhase(int phase, int result) {
     gCalPhase = phase; gCalPhaseStart = wallClock();
@@ -610,7 +809,7 @@ static void batteryTick(void) {
     if(gBatteryStopping || !batteryActive()) return;
     batteryObserve();
     // Another charge manager may want the adapter: never leave it cut for them.
-    if(gConflict[0]) { restoreAdapter(); batteryApplyEnergyMode(0); return; }
+    if(gConflict[0]) { restoreAdapter(); batteryApplyEnergyMode(0); gPowerUITarget = -1; return; }
     double now = wallClock();
     if(gCalPhase != CalIdle) {
         int next = calibrationNext(gCalPhase, gLastReading, now - gCalPhaseStart, gBattery);
@@ -618,11 +817,14 @@ static void batteryTick(void) {
     }
     if(gDischargeTarget && gLastReading.valid
        && (gLastReading.percent <= gDischargeTarget || !gLastReading.plugged || now > gDischargeDeadline)) gDischargeTarget = 0;
-    int cut = gAdapterSupported
-        && batteryWantsCut(gLastReading, batteryDischargeTarget(gBattery, gLastReading, gDischargeTarget, gCalPhase));
+    int dischargeTarget = batteryDischargeTarget(gBattery, gLastReading, gDischargeTarget, gCalPhase);
+    int cut = gAdapterSupported && batteryWantsCut(gLastReading, dischargeTarget);
     gHeatHeld = batteryHeatHold(gBattery, gLastReading, gHeatHeld);
     int want = batteryShouldInhibit(gBattery, gLastReading, gTopUp || calibrationCharging(gCalPhase), gInhibited) || gHeatHeld;
-    if(gBackend != BatteryBackendNone && want != gInhibited) {
+    if(gBackend == BatteryBackendPowerUI) {
+        int desired = batteryPowerUITarget(gBattery, gLastReading, gTopUp, gCalPhase, want, dischargeTarget, &gPowerUIHold);
+        batteryApplyPowerUI(desired, want);
+    } else if(gBackend != BatteryBackendNone && want != gInhibited) {
         smcLock(); gWriteFailed = writeInhibit(gBackend, want) != 0; smcUnlock();
         if(!gWriteFailed) gInhibited = want;
     }
@@ -638,11 +840,17 @@ static int batteryKeepsAwake(void) {
         && !gTopUp && !gInhibited && gLastReading.valid && gLastReading.external
         && gLastReading.percent < gBattery.limit;
 }
-// Asleep, nothing can stop charging at the limit, so optionally pause it first.
+// Asleep, nothing can stop charging at the limit on SMC backends, so optionally pause it first.
 static void batteryWillSleep(void) {
     restoreAdapter();   // asleep, nothing would stop the drain
     if(gBatteryStopping || !gBattery.enabled || !gBattery.sleepStop || gTopUp || gBattery.limit >= 100
        || gBackend == BatteryBackendNone || gConflict[0] || gInhibited) return;
+    if(gBackend == BatteryBackendPowerUI) {
+        int hold = clampPowerUISoC(gLastReading.valid ? gLastReading.percent : gBattery.limit);
+        gPowerUIHold = hold;
+        batteryApplyPowerUI(hold, 1);
+        return;
+    }
     smcLock(); if(writeInhibit(gBackend, 1) == 0) gInhibited = 1; smcUnlock();
 }
 // Exit (uninstall, shutdown) never leaves charging switched off. Ticks already
@@ -653,14 +861,16 @@ static void batteryRelease(void) {
     restoreAdapter();   // our own cut is always undone, conflict or not
     batteryApplyEnergyMode(0);  // a restart mid-discharge switches it off again
     if(gConflict[0]) return;
+    if(gBackend == BatteryBackendPowerUI) batteryApplyPowerUI(0, 0);
     smcLock();
-    if(gInhibited && gBackend != BatteryBackendNone && writeInhibit(gBackend, 0) == 0) gInhibited = 0;
+    if(gInhibited && (gBackend == BatteryBackendCHTE || gBackend == BatteryBackendCH0BC)
+       && writeInhibit(gBackend, 0) == 0) gInhibited = 0;
     unsigned char system = 0x00;
     if(gLedOwned && smcWriteBytes("ACLC", &system, 1) == 0) gLedOwned = 0;
     smcUnlock();
 }
 static void formatBatteryStatus(char *out, size_t size) {
-    static const char *backends[] = {"none", "chte", "ch0bc"};
+    static const char *backends[] = {"none", "chte", "ch0bc", "powerui"};
     snprintf(out, size, "OK backend=%s enabled=%d limit=%d sailing=%d sleepstop=%d stayawake=%d "
              "heat=%d heatlimit=%d led=%d topup=%d inhibited=%d heatheld=%d percent=%d external=%d "
              "charging=%d temp=%d ledsupported=%d adapter=%d cut=%d plugged=%d discharge=%d "
@@ -722,7 +932,7 @@ static int handleLine(int fd, const char *line) {
     int fan = -1, heartbeat = 0;
     float rpm;
     if(strcmp(line, "PING") == 0) strcpy(reply, "OK\n");
-    else if(strcmp(line, "VERSION") == 0) strcpy(reply, "OK 8\n");
+    else if(strcmp(line, "VERSION") == 0) strcpy(reply, "OK 9\n");
     else if(strcmp(line, "HB") == 0) { strcpy(reply, "OK\n"); heartbeat = 1; }
     else if(strcmp(line, "AUTOALL") == 0) strcpy(reply, autoAll() == 0 ? "OK\n" : "ERR auto\n");
     else if(sscanf(line, "AUTO %d %c", &fan, &extra) == 1 && strncmp(line, "AUTO ", 5) == 0) {
@@ -758,6 +968,7 @@ static int handleLine(int fd, const char *line) {
             BatteryConfig update = gBattery;
             if(parseBatterySet(line + 5, &update) != 0) return;
             if(saveBatteryConfig(update) != 0) { result = -2; return; }
+            if(update.limit > gBattery.limit) { gInhibited = 0; gPowerUIHold = 0; }
             gBattery = update; result = 0;
             batteryTick();
         });
@@ -812,8 +1023,8 @@ int main(void) {
     chmod(SOCK_PATH, 0666); // Every command additionally checks the console user's uid.
     gClientRequirement = copyClientRequirement();
     startBatteryControl();
-    static const char *backends[] = {"none", "chte", "ch0bc"};
-    fprintf(stderr, "omnistats-smcd protocol 8: %d fans, battery backend %s, %s clients\n", gFanCount,
+    static const char *backends[] = {"none", "chte", "ch0bc", "powerui"};
+    fprintf(stderr, "omnistats-smcd protocol 9: %d fans, battery backend %s, %s clients\n", gFanCount,
         backends[gBackend], !gSignedHelper ? "console-user" : gClientRequirement ? "signed" : "no (requirement unavailable)");
     while(!gStop) {
         struct pollfd listening = {server, POLLIN, 0};

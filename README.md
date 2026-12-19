@@ -126,11 +126,16 @@ closed.
   pauses charging at your limit by writing the SMC key `CHTE` (`CH0B`/`CH0C` on
   older firmware). Charging resumes only once the charge falls to the "resume"
   level (sailing mode), so the battery doesn't cycle around the limit.
-- **macOS's own charge limit** (System Settings › Battery, macOS 26.4+) stays in
-  place as a safety net. Only System Settings can change it; if your limit is
-  above it, the Battery pane tells you to raise it.
-- Firmware in recent updates reportedly rejects these writes (macOS 15.8 / 26.7 /
-  27). On such a Mac the pane says so and points to macOS's own limit.
+- On newer firmware that locks direct SMC charge writes (macOS 15.8 / 26.7 /
+  27+), the helper automatically falls back to macOS's native `PowerUIAgent`
+  smart-charging policy (`com.apple.smartcharging.topoffprotection`), keeping
+  20–100 % limits, sailing mode (holding on wall pass-through power without
+  forced draining), heat protection and Top Up, and restoring any prior System
+  Settings limit when disabled or uninstalled.
+- On SMC backends, **macOS's own charge limit** (System Settings › Battery,
+  macOS 26.4+) stays in place as a safety net; if your limit is above it, the
+  Battery pane tells you to raise it. If neither backend is available, the pane
+  points to macOS's own limit.
 - Options: pause charging before sleep, and stay out of idle sleep until the
   limit is reached. **Charge to full now** lifts the limit until you unplug.
 - **Heat protection** pauses charging while the battery is above a temperature
