@@ -113,7 +113,7 @@ enum UISnapshots {
         store.config.showProcesses = false
         store.config.mode = .curve   // the Fans page's richest state
 
-        cbTestAvailable(1); cbTestVersion(8)
+        cbTestAvailable(1); cbTestVersion(9)
         if let range = ProcessInfo.processInfo.environment["OMNISTATS_SNAPSHOT_RANGE"].flatMap(HistoryRange.init(rawValue:)) {
             BatteryPane.initialRange = range
         }

@@ -341,6 +341,8 @@ struct LogicTests {
         let status = ChargeControlStatus(reply: statusLine)
         check(status?.backend == .chte && status?.settings == ChargeLimitSettings(enabled: true, limit: 80, sailing: 5, sleepStop: false,
               stayAwake: true, heatProtect: true, heatLimit: 42, ledMode: .status, autoDischarge: true), "Charge-control status parses settings")
+        check(ChargeControlStatus(reply: statusLine.replacingOccurrences(of: "backend=chte", with: "backend=powerui"))?.backend == .powerui,
+              "Charge-control status parses the PowerUIAgent backend")
         check(status?.adapterSupported == true && status?.adapterCut == true && status?.plugged == true && status?.dischargeTarget == 60
               && status?.calibration == .discharge && status?.calibrationElapsed == 900 && status?.percent == 85,
               "Adapter, discharge and calibration state")

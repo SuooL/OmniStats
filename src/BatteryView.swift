@@ -218,7 +218,7 @@ struct ChargeControlCard: View {
                 Text(L.f("cc.resumeAt", settings.resumeAt)).font(Theme.Typo.body).foregroundStyle(Theme.ink)
             }
             .help(L.t("cc.resumeHelp"))
-            nativeLimitNote(settings.limit)
+            if status.backend != .powerui { nativeLimitNote(settings.limit) }
             Text(stateText(status)).font(Theme.Typo.caption).foregroundStyle(Theme.ink2)
             if external { topUpRow(status) }
             RowDivider()
@@ -280,7 +280,7 @@ struct ChargeControlCard: View {
     @ViewBuilder private func topUpRow(_ status: ChargeControlStatus) -> some View {
         HStack(spacing: 10) {
             Button(L.t(status.topUp ? "cc.cancelTopUp" : "cc.topUp")) { control.setTopUp(!status.topUp) }.secondaryButton()
-            if status.topUp, let native = control.nativeLimit, native < 100 { Note(L.f("cc.topUpNative", native)) }
+            if status.backend != .powerui, status.topUp, let native = control.nativeLimit, native < 100 { Note(L.f("cc.topUpNative", native)) }
         }
     }
 
@@ -479,7 +479,7 @@ struct DischargeCard: View {
     }
 
     @ViewBuilder private func calibrationStart(_ status: ChargeControlStatus) -> some View {
-        let native = control.nativeLimit ?? 100
+        let native = status.backend == .powerui ? 100 : (control.nativeLimit ?? 100)
         HStack(spacing: 10) {
             Button(L.t("dc.calibrate")) { confirmCalibration = true }
                 .secondaryButton()
